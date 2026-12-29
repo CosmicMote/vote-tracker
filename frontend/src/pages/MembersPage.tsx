@@ -26,6 +26,7 @@ export default function MembersPage() {
   const [all, setAll] = useState<Legislator[] | null>(null);
   const [saved, setSaved] = useState<MembersResponse | null>(null);
   const [draft, setDraft] = useState<string[]>([]);
+  const [former, setFormer] = useState<string[]>([]);
   const [state, setState] = useState("");
   const [query, setQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -40,6 +41,7 @@ export default function MembersPage() {
         setAll(l.legislators);
         setSaved(m);
         setDraft(m.tracked);
+        setFormer(m.former.map((p) => p.bioguide));
         setState(m.members[0]?.state ?? "");
       },
       (e) => setError((e as Error).message),
@@ -48,7 +50,9 @@ export default function MembersPage() {
 
   const byId = useMemo(() => new Map((all ?? []).map((p) => [p.bioguide, p])), [all]);
   const states = useMemo(() => [...new Set((all ?? []).map((p) => p.state))].sort(), [all]);
-  const dirty = saved !== null && draft.join() !== saved.tracked.join();
+  const dirty = 
+    saved !== null &&
+    (draft.join() !== saved.tracked.join() || former.join() !== saved.former.map((p) => p.bioguide).join());
 
   const candidates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -127,13 +131,20 @@ export default function MembersPage() {
       return out;
     });
 
+  const revert = () => {
+    if (!saved) return;
+    setDraft(saved.tracked);
+    setFormer(saved.former.map((p) => p.bioguide));
+  };
+
   const save = async () => {
     setSaving(true);
     setError(null);
     try {
-      const r = await api.saveMembers(draft);
+      const r = await api.saveMembers(draft, former);
       setSaved(r);
       setDraft(r.tracked);
+      setFormer(r.former.map((p) => p.bioguide));
       setNotice(
         r.job
           ? `Saved. Fetching sponsorships for the new members in the background (${r.job.label}).`
@@ -157,7 +168,7 @@ export default function MembersPage() {
           <p className="muted">Who your digest covers. Saved to config.toml, so you only choose once.</p>
         </div>
         <div className="toolbar-actions">
-          <button className="btn" onClick={() => setDraft(saved.tracked)} disabled={!dirty || saving}>
+          <button className="btn" onClick={revert} disabled={!dirty || saving}>
             Revert
           </button>
           <button className="btn primary" onClick={save} disabled={!dirty || saving || draft.length === 0}>
@@ -213,6 +224,39 @@ export default function MembersPage() {
               );
             })}
           </ul>
+          {former.length > 0 && (
+            <>
+              <h3>Left office</h3>
+              <ul className="member-list">
+                {saved.former
+                  .filter((p) => former.includes(p.bioguide))
+                  .map((p) => (
+                    <li key={p.bioguide}>
+                      <span>
+                        {p.chamber === "senate" ? "Sen. " : p.chamber === "house" ? "Rep. " : ""}
+                        {p.name}
+                        {p.seat && ` (${p.seat})`}
+                        <span className="muted small">
+                          {p.left && ` until ${p.left}`}
+                          {p.successor ? `; succeeded by ${p.successor}` : "; seat vacant"}
+                        </span>
+                      </span>
+                      <button
+                        className="btn small"
+                        onClick={() => setFormer((f) => f.filter((x) => x !== p.bioguide))}
+                        title="Stop showing this member in past weeks"
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+              </ul>
+              <p className="muted small">Still shown in the digests of the weeks they served.</p>
+            </>
+          )}
+          <p className="muted small">
+            When a member leaves office, whoever takes their seat is selected automatically.
+          </p>
           <p className="muted small">
             Votes for any member are already stored. A newly added member&rsquo;s introduced and cosponsored bills are
             fetched after you save (needs CONGRESS_GOV_API_KEY).

@@ -7,6 +7,7 @@ import re
 import sqlite3
 from html.parser import HTMLParser
 
+from ..congress import ordinal
 from ..sources.legislators import Person
 
 BILL_TYPES = ("hr", "s", "hres", "sres", "hjres", "sjres", "hconres", "sconres")
@@ -100,7 +101,7 @@ def bill_display(bill_type: str, number: str) -> str:
 
 
 def bill_web_url(congress: str | int, bill_type: str, number: str) -> str:
-    return f"https://www.congress.gov/bill/{congress}th-congress/{BILL_URL_SLUG[bill_type]}/{number}"
+    return f"https://www.congress.gov/bill/{ordinal(int(congress))}-congress/{BILL_URL_SLUG[bill_type]}/{number}"
 
 
 class _TextExtractor(HTMLParser):
@@ -200,6 +201,12 @@ def upsert_legislator_from_person(conn: sqlite3.Connection, person: Person, trac
     conn.executemany(
         "INSERT INTO party_membership (legislator_id, party, caucus, start_date, end_date) VALUES (?, ?, ?, ?, ?)",
         [(leg_id, a.party, a.caucus, a.start, a.end) for a in person.affiliations],
+    )
+    conn.execute("DELETE FROM legislator_term WHERE legislator_id=?", (leg_id,))
+    conn.executemany(
+        "INSERT INTO legislator_term (legislator_id, chamber, state, district, senate_class, start_date, end_date)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(leg_id, t.chamber, t.state, t.district, t.senate_class, t.start, t.end) for t in person.terms],
     )
     return leg_id
 

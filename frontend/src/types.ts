@@ -4,6 +4,7 @@ export interface Week {
   start: string;
   end: string;
   label: string;
+  congress: number;
 }
 
 export interface WeeksResponse {
@@ -124,10 +125,20 @@ export interface Location {
   district: string | null; // "0" for an at-large seat; null when the district map is not available
 }
 
+export interface FormerMember {
+  bioguide: string;
+  name: string;
+  chamber: "house" | "senate" | null;
+  seat: string | null; // e.g. "CO-5", or "CO" for a senator
+  left: string | null;
+  successor: string | null; // null while the seat is vacant
+}
+
 export interface MembersResponse {
   tracked: string[];
   members: Legislator[];
   missing: string[];
+  former: FormerMember[]; // tracked members who left office; still shown in the weeks they served
   job?: Job | null;
 }
 

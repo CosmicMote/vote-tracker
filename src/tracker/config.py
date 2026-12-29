@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AfterValidator, BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, PrivateAttr
 
 DEFAULT_CONFIG_PATH = Path("config.toml")
 
@@ -69,8 +69,12 @@ class MembersConfig(BaseModel):
         default_factory=list,
         description="Bioguide IDs. Chamber and LIS ID are resolved from the crosswalk. Empty until chosen.",
     )
+    former: list[str] = Field(
+        default_factory=list,
+        description="Tracked members who left office, added automatically. They still appear in the weeks they served.",
+    )
 
-    @field_validator("tracked")
+    @field_validator("tracked", "former")
     @classmethod
     def _upper(cls, v: list[str]) -> list[str]:
         out: list[str] = []
@@ -78,12 +82,6 @@ class MembersConfig(BaseModel):
             if b and b not in out:
                 out.append(b)
         return out
-
-
-class CongressConfig(BaseModel):
-    """Which Congress to follow."""
-
-    number: int = Field(119, ge=100, description="Congress number; 119 began on 2025-01-03.")
 
 
 class HttpConfig(BaseModel):
@@ -296,7 +294,6 @@ class Secrets(BaseModel):
 
 class Settings(BaseModel):
     members: MembersConfig = Field(default_factory=MembersConfig)
-    congress: CongressConfig = Field(default_factory=CongressConfig)
     http: HttpConfig = Field(default_factory=HttpConfig)
     senate: SenateConfig = Field(default_factory=SenateConfig)
     llm: LlmConfig = Field(default_factory=LlmConfig)
@@ -307,11 +304,11 @@ class Settings(BaseModel):
     scoring: ScoringConfig = Field(default_factory=ScoringConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     secrets: Secrets = Field(default_factory=Secrets, exclude=True)
+    _path: Path | None = PrivateAttr(None)  # the file these were loaded from
 
     @property
-    def sessions(self) -> list[str]:
-        """Session identifiers ('119-1', '119-2') for the configured Congress."""
-        return [f"{self.congress.number}-1", f"{self.congress.number}-2"]
+    def path(self) -> Path | None:
+        return self._path
 
 
 def email_problems(email: EmailConfig) -> list[dict]:
@@ -348,7 +345,13 @@ def email_problems(email: EmailConfig) -> list[dict]:
 
 def migrate_config(data: MutableMapping[str, Any]) -> None:
     """Move settings from where older config files kept them, in place. Works on a plain dict and
-    on a tomlkit document. [digest] output_dir moved to [storage] output_dir."""
+    on a tomlkit document. [digest] output_dir moved to [storage] output_dir. [congress] number is
+    gone: the Congress follows from the date, and a pinned one would stop at the end of its term."""
+    congress = data.get("congress")
+    if isinstance(congress, MutableMapping):
+        congress.pop("number", None)
+        if not congress:
+            del data["congress"]
     digest = data.get("digest")
     if isinstance(digest, MutableMapping) and "output_dir" in digest:
         value = digest.pop("output_dir")
@@ -367,6 +370,7 @@ def load_settings(path: Path | None = None) -> Settings:
     migrate_config(data)
     settings = Settings.model_validate(data)
     settings.secrets = Secrets.from_env()
+    settings._path = path
     for p in email_problems(settings.email):
         logging.getLogger(__name__).warning("config %s: %s.%s %s", path, *p["loc"], p["msg"])
     return settings

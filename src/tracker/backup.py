@@ -23,7 +23,7 @@ from pathlib import Path
 import tomlkit
 from pydantic import ValidationError
 
-from . import db
+from . import congress, db
 from .config import Settings, migrate_config
 from .config_store import write_config_text
 from .dropbox import Dropbox, DropboxError
@@ -70,7 +70,7 @@ def create_archive(conn: sqlite3.Connection, config_path: Path, dest: Path) -> d
             "version": VERSION,
             "created_at": db.utcnow(),
             "app_version": _app_version(),
-            "congress": settings.get("congress", {}).get("number"),
+            "congress": congress.current(),
             "tracked": settings.get("members", {}).get("tracked", []),
             "votes": votes,
         }

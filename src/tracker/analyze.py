@@ -192,9 +192,24 @@ def last_name(full: str) -> str:
     return parts[-1] if parts else full
 
 
-def tracked_members(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    """Representative first, then senators alphabetically by last name."""
-    rows = conn.execute("SELECT * FROM legislator WHERE tracked=1").fetchall()
+def tracked_members(conn: sqlite3.Connection, period: Period) -> list[dict]:
+    """The tracked members who served during the period, in the seat they held then:
+    representative first, then senators alphabetically by last name."""
+    start, end = period.start.isoformat(), period.end.isoformat()
+    rows = []
+    for leg in conn.execute("SELECT * FROM legislator WHERE tracked=1").fetchall():
+        terms = conn.execute(
+            "SELECT * FROM legislator_term WHERE legislator_id=? ORDER BY start_date", (leg["id"],)
+        ).fetchall()
+        # A Congress ends at noon on January 3, so a week that starts that day belongs to the next one.
+        held = [t for t in terms if t["start_date"] <= end and t["end_date"] >= start
+                and not (t["end_date"] == start and start.endswith("-01-03"))]
+        if terms and not held:
+            continue
+        member = dict(leg)
+        if held:
+            member.update({k: held[-1][k] for k in ("chamber", "state", "district")})
+        rows.append(member)
     return sorted(rows, key=lambda r: (r["chamber"] == "senate", last_name(r["name"]).lower(), r["name"]))
 
 
@@ -233,15 +248,15 @@ class VoteEval:
 def evaluate_member_votes(
     conn: sqlite3.Connection, legislator: sqlite3.Row, period: Period, cfg: ScoringConfig
 ) -> list[VoteEval]:
-    """Every vote in the member's own chamber during the period that they were seated for."""
+    """Every vote during the period that the member was seated for, in whichever chamber."""
     sponsored = sponsored_bill_ids(conn, legislator["id"])
     out = []
-    for v in votes_in_period(conn, period, legislator["chamber"]):
+    for v in votes_in_period(conn, period):
         mv = conn.execute(
             "SELECT * FROM member_vote WHERE vote_event_id=? AND legislator_id=?", (v["id"], legislator["id"])
         ).fetchone()
         if mv is None:
-            continue  # not seated for this vote (e.g. sworn in mid-period): not a missed vote
+            continue  # other chamber, or not seated yet (e.g. sworn in mid-period): not a missed vote
         cp = get_caucus_position(conn, v["id"], mv["caucus_at_vote"])
         bills = underlying_bills(conn, v["bill_id"])
         is_sponsor = any(b in sponsored for b in bills)
@@ -296,10 +311,10 @@ def select_notable(evals: list[VoteEval], top_n: int) -> set[int]:
     return {e.vote["id"] for g in ranked[:top_n] for e in g}
 
 
-def is_speaker(conn: sqlite3.Connection, legislator: sqlite3.Row, period: Period, congress: int) -> bool:
+def is_speaker(conn: sqlite3.Connection, legislator: dict, period: Period) -> bool:
     if legislator["chamber"] != "house":
         return False
-    crosswalk = load_crosswalk(conn, congress)
+    crosswalk = load_crosswalk(conn)
     person = crosswalk.by_bioguide.get(legislator["bioguide_id"]) if crosswalk else None
     return bool(person and person.is_speaker_on(period.end.isoformat()))
 
@@ -318,13 +333,13 @@ def run_analyze(conn: sqlite3.Connection, settings: Settings, period: Period) ->
     result.stats["votes"] = len(votes)
     ps, pe = period.start.isoformat(), period.end.isoformat()
 
-    for leg in tracked_members(conn):
+    for leg in tracked_members(conn, period):
         conn.execute(
             "DELETE FROM finding WHERE legislator_id=? AND period_start=? AND period_end=?", (leg["id"], ps, pe)
         )
         evals = evaluate_member_votes(conn, leg, period, cfg)
         notable = select_notable(evals, settings.digest.top_n)
-        speaker = is_speaker(conn, leg, period, settings.congress.number)
+        speaker = is_speaker(conn, leg, period)
         rows = []
         for e in evals:
             detail = e.detail()
@@ -364,23 +379,24 @@ def run_analyze(conn: sqlite3.Connection, settings: Settings, period: Period) ->
 
 
 def delegation_splits(conn: sqlite3.Connection, period: Period) -> list[dict]:
-    """Senate votes where two tracked senators voted opposite ways (yea against nay)."""
-    senators = [m for m in tracked_members(conn) if m["chamber"] == "senate"]
+    """Senate votes where two tracked senators voted opposite ways (yea against nay). In a week when a
+    seat changed hands there can be three; each vote compares the two who were seated for it."""
+    senators = [m for m in tracked_members(conn, period) if m["chamber"] == "senate"]
     if len(senators) < 2:
         return []
-    a, b = senators[0], senators[1]
     out = []
     for v in votes_in_period(conn, period, "senate"):
-        pos = {}
-        for s in (a, b):
+        seated = []
+        for s in senators:
             r = conn.execute(
                 "SELECT position, position_raw FROM member_vote WHERE vote_event_id=? AND legislator_id=?",
                 (v["id"], s["id"]),
             ).fetchone()
-            pos[s["id"]] = r
-        pa, pb = pos[a["id"]], pos[b["id"]]
-        if pa and pb and {pa["position"], pb["position"]} == {"yea", "nay"}:
-            out.append({"vote": v, "positions": [(a, pa["position_raw"]), (b, pb["position_raw"])]})
+            if r:
+                seated.append((s, r))
+        pair = seated[:2]
+        if {r["position"] for _, r in pair} == {"yea", "nay"}:
+            out.append({"vote": v, "positions": [(s, r["position_raw"]) for s, r in pair]})
     return out
 
 
@@ -390,8 +406,8 @@ def member_stats(conn: sqlite3.Connection, legislator: sqlite3.Row, period: Peri
         "SELECT mv.position, cp.majority, cp.cohesion FROM member_vote mv"
         " JOIN vote_event v ON v.id = mv.vote_event_id"
         " LEFT JOIN caucus_position cp ON cp.vote_event_id = v.id AND cp.caucus = mv.caucus_at_vote"
-        " WHERE mv.legislator_id=? AND v.vote_date >= ? AND v.vote_date < ? AND v.chamber=?",
-        (legislator["id"], period.start_utc, period.end_utc, legislator["chamber"]),
+        " WHERE mv.legislator_id=? AND v.vote_date >= ? AND v.vote_date < ?",
+        (legislator["id"], period.start_utc, period.end_utc),
     ).fetchall()
     cast = sum(1 for r in rows if r["position"] in ("yea", "nay", "present"))
     missed = sum(1 for r in rows if r["position"] == "not_voting")
@@ -425,7 +441,8 @@ def explain_vote(conn: sqlite3.Connection, settings: Settings, chamber: str, ses
         "caucus_positions": [dict(r) for r in cps],
         "members": [],
     }
-    for leg in tracked_members(conn):
+    day = datetime.fromisoformat(v["vote_date"].replace("Z", "+00:00")).astimezone(ZoneInfo(settings.digest.timezone)).date()
+    for leg in tracked_members(conn, Period(day, day, settings.digest.timezone)):
         if leg["chamber"] != chamber:
             continue
         mv = conn.execute(

@@ -204,7 +204,7 @@ def test_ingest_never_holds_the_write_lock_during_downloads(tmp_path, settings):
     respx.get(path__regex=r"^/v3/member/D000197/(co)?sponsored-legislation$").mock(side_effect=page)
     http = HttpClient("t/0", min_interval_seconds=0, max_attempts=1, sleep=lambda s: None)
     person = Person("D000197", None, "Diana DeGette", "DeGette", "house", "CO", "1")
-    ingest_members(conn, CongressGovClient(http, "K"), [person], 119, IngestResult(), "2025-12-11")
+    ingest_members(conn, CongressGovClient(http, "K"), [person], [119], IngestResult(), "2025-12-11")
     http.close()
     assert blocked == []
     assert conn.execute("SELECT COUNT(*) FROM run_log WHERE command='probe'").fetchone()[0] == 6

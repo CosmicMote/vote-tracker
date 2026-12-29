@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from jinja2 import Environment, PackageLoader, select_autoescape
 
-from . import analyze
+from . import analyze, congress
 from .analyze import Period
 from .config import Settings
 from .normalize.common import bill_display
@@ -132,7 +132,7 @@ def vote_context(conn: sqlite3.Connection, vote: sqlite3.Row, member: sqlite3.Ro
     line1 = vote_outcome_line(conn, vote)
     position = detail["position"]
     label = POSITION_LABELS[position] if detail["position_raw"] in ("Aye", "No") else detail["position_raw"]
-    who = f"{member_title(member['chamber'])} {member['name']}"
+    who = f"{member_title(vote['chamber'])} {member['name']}"
     cp = analyze.get_caucus_position(conn, vote["id"], detail["caucus"])
     cname = caucus_name(detail["caucus"])
     if cp is None or cp.total == 0:
@@ -313,6 +313,12 @@ class DigestBuilder:
             attempt = self.conn.execute(
                 "SELECT cursor, last_run FROM sync_state WHERE source=?", (f"ingest_attempt:{chamber}",)
             ).fetchone()
+            number = congress.number_on(local_dt(attempt["last_run"], "America/New_York").date()) if attempt else 0
+            if attempt and attempt["cursor"] == "unpublished" and self.period.end >= congress.start(number):
+                out.append(
+                    f"{label} votes of the {congress.ordinal(number)} Congress aren't published yet. "
+                    "They will appear here once they are."
+                )
             if attempt and attempt["cursor"] == "failed":
                 ok = self.conn.execute(
                     "SELECT last_run FROM sync_state WHERE source=?", (f"ingest_ok:{chamber}",)
@@ -323,7 +329,7 @@ class DigestBuilder:
 
     def build(self) -> dict:
         splits = self.splits()
-        members = [self.member_section(m) for m in analyze.tracked_members(self.conn)]
+        members = [self.member_section(m) for m in analyze.tracked_members(self.conn, self.period)]
         n_notable = sum(len(m["notable"]) for m in members)
         n_breaks = sum(len(m["breaks"]) for m in members)
         week = fmt_date(self.period.start)

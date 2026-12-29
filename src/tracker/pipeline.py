@@ -15,7 +15,7 @@ from datetime import date
 from pathlib import Path
 from typing import Iterator
 
-from . import analyze, db, deliver, render
+from . import analyze, congress, db, deliver, render
 from .config import Settings, email_problems
 
 log = logging.getLogger("tracker")
@@ -60,9 +60,16 @@ def bump_data_version(conn: sqlite3.Connection) -> None:
 
 def analysis_signature(conn: sqlite3.Connection, s: Settings) -> str:
     """Changes whenever the data, the tracked members, or the scoring/digest settings change."""
+    # Who served in a week depends on their terms, which can change without any new votes.
+    terms = conn.execute(
+        "SELECT l.bioguide_id, t.chamber, t.start_date, t.end_date FROM legislator_term t"
+        " JOIN legislator l ON l.id = t.legislator_id WHERE l.tracked=1 ORDER BY 1, 3"
+    ).fetchall()
     basis = {
+        "terms": [tuple(r) for r in terms],
         "data": data_version(conn),
         "tracked": s.members.tracked,
+        "former": s.members.former,
         "scoring": s.scoring.model_dump(mode="json"),
         "top_n": s.digest.top_n,
         "missed_min": s.digest.missed_vote_min_score,
@@ -208,9 +215,10 @@ def refresh_members(conn: sqlite3.Connection, s: Settings, bioguides: list[str],
             now = datetime.now(UTC)
             result = IngestResult()
             crosswalk = ensure_crosswalk(conn, s, sources.http, result, now)
-            people = [crosswalk.resolve(b) for b in bioguides]
+            people = [crosswalk.by_bioguide[b] for b in bioguides if b in crosswalk.by_bioguide]
+            congresses = list(range(congress.first_stored(conn), congress.current() + 1))
             cutoff = (now.date() - timedelta(days=s.storage.corrections_window_days)).isoformat()
-            ingest_members(conn, sources.congress, people, s.congress.number, result, cutoff)
+            ingest_members(conn, sources.congress, people, congresses, result, cutoff)
             ingest_bills(conn, sources.congress, s, result, now)
             run["stats"] = {"members": bioguides, **result.as_dict()}
             run["status"] = result.status
@@ -229,8 +237,8 @@ def apply_tracked(conn: sqlite3.Connection, s: Settings) -> None:
     from .normalize import load_crosswalk, sync_tracked
     from .normalize.context import NormalizeContext
 
-    ctx = NormalizeContext(conn=conn, crosswalk=load_crosswalk(conn, s.congress.number), tracked=set(s.members.tracked))
-    sync_tracked(ctx, s.members.tracked)
+    ctx = NormalizeContext(conn=conn, crosswalk=load_crosswalk(conn), tracked={*s.members.tracked, *s.members.former})
+    sync_tracked(ctx, s)
     conn.commit()
 
 

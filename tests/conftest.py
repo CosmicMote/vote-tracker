@@ -40,6 +40,16 @@ def clean_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def pinned_calendar(monkeypatch):
+    """The fixtures are from the 119th Congress, so the suite runs in its last days. Rollover tests move on."""
+    from datetime import date
+
+    from tracker import congress
+
+    monkeypatch.setattr(congress, "today", lambda: date(2026, 12, 29))
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(

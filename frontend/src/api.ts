@@ -50,6 +50,13 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return (await res.json()) as T;
 }
 
+// Members are saved on the Members tab, and by the server when a seat changes hands. A settings form
+// that has been open for a while must not send back an old list.
+function withoutMembers(values: ConfigValues): ConfigValues {
+  const { members: _, ...rest } = values;
+  return rest;
+}
+
 // Every URL is relative to the page, so the app works at the site root or under a path prefix
 // (API_PATH, e.g. https://example.com/tracker/) without rebuilding.
 export const api = {
@@ -61,12 +68,13 @@ export const api = {
   send: (week: string) => request<Job>("POST", `api/digest/${week}/send`),
   legislators: () => request<{ legislators: Legislator[] }>("GET", "api/legislators"),
   members: () => request<MembersResponse>("GET", "api/members"),
-  saveMembers: (tracked: string[]) => request<MembersResponse>("PUT", "api/members", { tracked }),
+  saveMembers: (tracked: string[], former: string[]) =>
+    request<MembersResponse>("PUT", "api/members", { tracked, former }),
   locate: (lat: number, lon: number) => request<Location>("GET", `api/locate?lat=${lat}&lon=${lon}`),
   config: () => request<ConfigResponse>("GET", "api/config"),
-  saveConfig: (values: ConfigValues) => request<ConfigResponse>("PUT", "api/config", { values }),
+  saveConfig: (values: ConfigValues) => request<ConfigResponse>("PUT", "api/config", { values: withoutMembers(values) }),
   validateConfig: (values: ConfigValues) =>
-    request<{ errors: FieldError[] }>("POST", "api/config/validate", { values }),
+    request<{ errors: FieldError[] }>("POST", "api/config/validate", { values: withoutMembers(values) }),
   jobs: () => request<JobsResponse>("GET", "api/jobs"),
   startJob: (kind: string, extra: Record<string, unknown> = {}) => request<Job>("POST", "api/jobs", { kind, ...extra }),
   backupExportUrl: "api/backup/export",

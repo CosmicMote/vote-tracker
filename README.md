@@ -9,7 +9,7 @@ A self-hosted web app that tracks what your congressional delegation (one U.S. r
 
 Each week opens with **delegation splits**: Senate votes where your two senators voted opposite ways.
 
-You browse any week of the 119th Congress (both chambers) in the web app, and it can email you the previous week's digest every Saturday morning. A Senate item looks like this (illustrative; the bullets come from the summarizer):
+You browse any week since the start of the 119th Congress (both chambers) in the web app, and it can email you the previous week's digest every Saturday morning. A Senate item looks like this (illustrative; the bullets come from the summarizer):
 
 > ### Makes continuing appropriations for fiscal year 2026 (H.R. 5371)
 > - *(2–4 bullets from the bill summary)*
@@ -75,7 +75,7 @@ After that, the app keeps itself up to date: it fetches new data daily and, if e
 
 ## Using the app
 
-**Digest tab.** Pick any week from the start of the 119th Congress (January 3, 2025) up to last week, which is the default. Arrows step one week at a time, and each week has its own URL (`#/digest/2026-09-14`), so you can bookmark it. Votes show up immediately. Bill summaries are written in the background and fill in as they finish; until then the page shows an excerpt of the official Congressional Research Service (CRS) summary. The week you're viewing gets priority over summaries for other weeks, and while its summaries wait, the page says what they are waiting behind.
+**Digest tab.** Pick any week up to last week, which is the default. Weeks are grouped by Congress and go back to the start of the earliest Congress you have loaded votes for. Arrows step one week at a time, and each week has its own URL (`#/digest/2026-09-14`), so you can bookmark it. Votes show up immediately. Bill summaries are written in the background and fill in as they finish; until then the page shows an excerpt of the official Congressional Research Service (CRS) summary. The week you're viewing gets priority over summaries for other weeks, and while its summaries wait, the page says what they are waiting behind.
 
 **Members tab.** Choose who the digest covers, by state or by name search. Votes for every member of Congress are already stored, so a newly added member's votes appear at once. Saving starts a short background job that fetches the new member's introduced and cosponsored bills.
 
@@ -86,6 +86,16 @@ After that, the app keeps itself up to date: it fetches new data daily and, if e
 - **Jobs:** background jobs with live status, and the history of past runs.
 - **Secrets:** whether each one is set; values are never shown.
 - **Settings:** every setting, with help text for each. Your changes are checked as you type, problems show under their fields, and Save stays disabled until they are fixed. Email settings are checked for whether they can actually send (a real SMTP host, real From/To addresses rather than the `example.com` placeholders). Settings are saved to `/data/config.toml`; the previous version is kept as `config.toml.bak`.
+
+### When a new Congress begins
+
+Nothing needs changing. A new Congress starts every odd year on January 3, and the app follows the calendar:
+
+- **Votes.** Updates start fetching the new Congress, and keep collecting late votes and corrections from the old one for 60 days. Senate votes usually take longer to appear, because Voteview adds a new Congress's files some time after it begins; until then the digest says so.
+- **Your members.** When a tracked member leaves office, whoever takes their seat is selected automatically: the representative of the same district, or the senator in the same seat. This works at any time, not only after elections. If the seat is vacant, the app keeps checking until someone fills it. It learns of changes from the congress-legislators list, which it checks daily while a change is due.
+- **Earlier weeks.** Every earlier Congress stays browsable, and each week shows whoever held your seats then. The Members tab lists those who left office; remove one there to stop showing them in past weeks.
+
+If district lines were redrawn, the same district number may no longer be where you live. Check it with **Use my location** on the Members tab. A representative who is re-elected in a different district stays selected.
 
 ### Scheduled updates and the weekly email
 

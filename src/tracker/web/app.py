@@ -9,6 +9,7 @@ websites open in the same browser from driving it:
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import sqlite3
@@ -27,15 +28,16 @@ from pydantic import BaseModel, ValidationError
 from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .. import analyze, backup, db, pipeline
+from .. import analyze, backup, congress, db, pipeline
 from ..analyze import last_name
 from ..config import EmailConfig, MembersConfig, Settings, email_problems, load_settings
-from ..config_store import save_settings
+from ..config_store import config_lock, save_settings
 from ..logs import configure_logging
 from ..render import DigestBuilder, fmt_date, render_digest
 from ..sources import census
 from ..sources.http import HttpClient, HttpError
 from ..sources.legislators import Crosswalk, CrosswalkError, Person
+from ..succession import holder, seat_key, stored_terms
 from ..summarize import pending_summaries
 from .jobs import Job, JobRunner
 from .scheduler import Scheduler
@@ -58,18 +60,43 @@ class UIFiles(StaticFiles):
         return response
 
 
+log = logging.getLogger(__name__)
+
+
 class AppState:
     def __init__(self, config_path: Path):
         self.config_path = config_path
-        self.settings = load_settings(config_path)
+        self._settings = load_settings(config_path)
+        self._stamp = self._file_stamp()
         self.runner = JobRunner(lambda: self.settings)
         self.analyze_lock = threading.Lock()
         self.auto_summarized: set[str] = set()
         self._crosswalk: tuple[str, Crosswalk] | None = None
 
+    def _file_stamp(self) -> tuple[int, int] | None:
+        try:
+            st = self.config_path.stat()
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size
+
+    @property
+    def settings(self) -> Settings:
+        """Reloaded when config.toml changes: a job, or the CLI, updates it when a seat changes hands."""
+        stamp = self._file_stamp()
+        if stamp and stamp != self._stamp:
+            try:
+                self.reload()
+            except (OSError, ValueError) as e:  # e.g. an unfinished hand edit
+                self._stamp = stamp
+                log.error("config.toml can't be read; keeping the settings already loaded: %s", e)
+        return self._settings
+
     def reload(self) -> Settings:
-        self.settings = load_settings(self.config_path)
-        return self.settings
+        stamp = self._file_stamp()
+        self._settings = load_settings(self.config_path)
+        self._stamp = stamp
+        return self._settings
 
     def conn(self) -> sqlite3.Connection:
         conn = db.connect(self.settings.storage.db_path)
@@ -89,32 +116,33 @@ class AppState:
 # --- helpers ----------------------------------------------------------------------
 
 
-def congress_start(congress: int) -> date:
-    return date(1789 + 2 * (congress - 1), 1, 3)
-
-
-def week_range(s: Settings) -> tuple[date, date]:
-    """Mondays of the first week of the Congress and of the last full week."""
+def week_range(conn: sqlite3.Connection, s: Settings) -> tuple[date, date]:
+    """Mondays of the first week of the earliest Congress with votes stored, and of the last full week."""
     tz = s.digest.timezone
-    first = analyze.week_containing(congress_start(s.congress.number), tz).start
+    first = analyze.week_containing(congress.start(congress.first_stored(conn)), tz).start
     last = analyze.last_full_week(tz).start
     return first, max(first, last)
 
 
-def parse_week(s: Settings, week: str) -> analyze.Period:
+def parse_week(conn: sqlite3.Connection, s: Settings, week: str) -> analyze.Period:
     try:
         d = date.fromisoformat(week)
     except ValueError:
         raise HTTPException(400, f"Invalid week {week!r}; use YYYY-MM-DD.") from None
     period = analyze.week_containing(d, s.digest.timezone)
-    first, last = week_range(s)
+    first, last = week_range(conn, s)
     if not first <= period.start <= last:
         raise HTTPException(400, f"Week must be between {first} and {last}.")
     return period
 
 
 def week_info(p: analyze.Period) -> dict:
-    return {"start": p.start.isoformat(), "end": p.end.isoformat(), "label": f"{fmt_date(p.start)} – {fmt_date(p.end)}"}
+    return {
+        "start": p.start.isoformat(),
+        "end": p.end.isoformat(),
+        "label": f"{fmt_date(p.start)} – {fmt_date(p.end)}",
+        "congress": congress.number_on(p.end),
+    }
 
 
 def person_dict(p: Person) -> dict:
@@ -240,6 +268,7 @@ def _crosswalk_job(conn: sqlite3.Connection, s: Settings) -> dict:
 
 class MembersIn(BaseModel):
     tracked: list[str]
+    former: list[str] | None = None  # to stop showing some of them; leave out to keep all
 
 
 class ConfigIn(BaseModel):
@@ -322,8 +351,8 @@ def create_app(
     @app.get("/api/status")
     def status() -> dict:
         s = state.settings
-        first, last = week_range(s)
         with closing(state.conn()) as conn:
+            first, last = week_range(conn, s)
             stale = DigestBuilder(conn, s, analyze.week_containing(last, s.digest.timezone)).stale_warnings()
             counts = {
                 r["chamber"]: {"votes": r["n"], "latest": r["latest"]}
@@ -334,7 +363,7 @@ def create_app(
         return {
             "config_path": str(state.config_path),
             "db_path": str(s.storage.db_path),
-            "congress": s.congress.number,
+            "congress": congress.current(),
             "provider": f"{s.llm.provider}:{s.llm.model}",
             "email_enabled": s.email.enabled,
             "secrets": secrets_status(s),
@@ -349,7 +378,8 @@ def create_app(
     @app.get("/api/weeks")
     def weeks() -> dict:
         s = state.settings
-        first, last = week_range(s)
+        with closing(state.conn()) as conn:
+            first, last = week_range(conn, s)
         out, d = [], last
         while d >= first:
             out.append(week_info(analyze.week_containing(d, s.digest.timezone)))
@@ -357,6 +387,10 @@ def create_app(
         return {"default": last.isoformat(), "first": first.isoformat(), "last": last.isoformat(), "weeks": out}
 
     # --- digest ---------------------------------------------------------------
+
+    def requested_period(week: str) -> analyze.Period:
+        with closing(state.conn()) as conn:
+            return parse_week(conn, state.settings, week)
 
     def analyzed_digest(period: analyze.Period) -> tuple[dict, list[int], bool]:
         s = state.settings
@@ -370,7 +404,7 @@ def create_app(
     @app.get("/api/digest/{week}")
     def digest(week: str) -> dict:
         s = state.settings
-        period = parse_week(s, week)
+        period = requested_period(week)
         ctx, pending, reanalyzed = analyzed_digest(period)
         key = f"summarize:{period.start.isoformat()}"
         # The week being viewed comes first: summaries for other weeks that have not started yet
@@ -399,7 +433,7 @@ def create_app(
     @app.get("/api/digest/{week}/email", response_class=HTMLResponse)
     def digest_email(week: str) -> HTMLResponse:
         s = state.settings
-        period = parse_week(s, week)
+        period = requested_period(week)
         with closing(state.conn()) as conn:
             with state.analyze_lock:
                 pipeline.analyze_if_stale(conn, s, period)
@@ -408,13 +442,13 @@ def create_app(
 
     @app.post("/api/digest/{week}/summarize")
     def digest_summarize(week: str) -> dict:
-        period = parse_week(state.settings, week)
+        period = requested_period(week)
         return submit_summarize(state, period).as_dict()
 
     @app.post("/api/digest/{week}/send")
     def digest_send(week: str) -> dict:
         s = state.settings
-        period = parse_week(s, week)
+        period = requested_period(week)
         if not s.email.enabled:
             raise HTTPException(409, "Email is disabled. Enable it on the Admin tab first.")
         if problems := email_problems(s.email):
@@ -463,7 +497,19 @@ def create_app(
                 resolved.append(person_dict(p))
             else:
                 missing.append(b)
-        return {"tracked": s.members.tracked, "members": resolved, "missing": missing}
+        former = []
+        for b in s.members.former:
+            row = conn.execute("SELECT name FROM legislator WHERE bioguide_id=?", (b,)).fetchone()
+            terms = stored_terms(conn, b)
+            entry = {"bioguide": b, "name": row["name"] if row else b, "chamber": None, "seat": None, "left": None,
+                     "successor": None}
+            if terms:
+                t = terms[-1]
+                next_up = holder(xw, seat_key(t))
+                entry |= {"chamber": t.chamber, "seat": f"{t.state}-{t.district}" if t.district else t.state,
+                          "left": fmt_date(date.fromisoformat(t.end)), "successor": next_up.name if next_up else None}
+            former.append(entry)
+        return {"tracked": s.members.tracked, "members": resolved, "missing": missing, "former": former}
 
     @app.get("/api/members")
     def get_members() -> dict:
@@ -475,16 +521,21 @@ def create_app(
         save_settings(state.config_path, new)
         s = state.reload()
         added = [b for b in s.members.tracked if b not in old.members.tracked]
-        if s.members.tracked != old.members.tracked:
+        if s.members != old.members:
             with closing(state.conn()) as conn:
                 pipeline.apply_tracked(conn, s)
         return submit_refresh_members(state, added) if added and s.secrets.congress_gov_api_key else None
 
     @app.put("/api/members")
     def put_members(body: MembersIn) -> dict:
+        with config_lock:
+            return _put_members(body)
+
+    def _put_members(body: MembersIn) -> dict:
         old = state.settings
         try:
             tracked = MembersConfig(tracked=body.tracked).tracked
+            keep = old.members.former if body.former is None else MembersConfig(former=body.former).former
         except ValidationError as e:
             raise HTTPException(422, validation_detail(e)) from None
         if not tracked:
@@ -493,11 +544,13 @@ def create_app(
             xw = state.current_crosswalk(conn)
             try:
                 for b in tracked:
-                    xw.resolve(b)
+                    if b not in old.members.tracked:  # one who just left stays until their seat is filled
+                        xw.resolve(b)
             except CrosswalkError as e:
                 raise HTTPException(422, str(e)) from None
         data = old.model_dump(mode="json")
         data["members"]["tracked"] = tracked
+        data["members"]["former"] = [b for b in old.members.former if b in keep and b not in tracked]
         job = save_and_apply(Settings.model_validate(data), old)
         with closing(state.conn()) as conn:
             payload = members_payload(state.settings, conn)
@@ -509,7 +562,7 @@ def create_app(
         s = state.settings
         http = HttpClient(s.http.user_agent, s.http.min_interval_seconds, s.http.timeout_seconds, s.http.max_attempts)
         try:
-            loc = census.locate(http, lat, lon, s.congress.number)
+            loc = census.locate(http, lat, lon, congress.current())
         except HttpError as e:
             raise HTTPException(502, f"The Census geocoder did not answer: {e}") from None
         finally:
@@ -536,6 +589,10 @@ def create_app(
     def check_values(values: dict) -> tuple[Settings | None, list[dict]]:
         """Everything that must hold before settings are saved: the config model's own rules,
         email readiness, and tracked members that resolve to current members of Congress."""
+        # The Admin form leaves members out: they are chosen on the Members tab, and a form opened
+        # before a seat changed hands must not bring back the member who left.
+        members = {**state.settings.members.model_dump(), **(values.get("members") or {})}
+        values = {**values, "members": members}
         try:
             new = Settings.model_validate(values)
         except ValidationError as e:
@@ -563,6 +620,10 @@ def create_app(
 
     @app.put("/api/config")
     def put_config(body: ConfigIn) -> dict:
+        with config_lock:
+            return _put_config(body)
+
+    def _put_config(body: ConfigIn) -> dict:
         old = state.settings
         new, errors = check_values(body.values)
         if errors or new is None:
@@ -611,7 +672,7 @@ def create_app(
         else:
             if not body.week:
                 raise HTTPException(400, "summarize needs a week")
-            job = submit_summarize(state, parse_week(s, body.week))
+            job = submit_summarize(state, requested_period(body.week))
         return job.as_dict()
 
     # --- backup ---------------------------------------------------------------

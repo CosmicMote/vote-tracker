@@ -72,8 +72,8 @@ def _item_ref(item: dict[str, Any]) -> tuple[str, str] | None:
     return parse_bill_ref(f"{item['type']} {item['number']}")
 
 
-def normalize_sponsorship_page(ctx: NormalizeContext, payload: str, bioguide: str, role: str, congress: int) -> int:
-    """One page of /member/{id}/sponsored-legislation or /cosponsored-legislation."""
+def normalize_sponsorship_page(ctx: NormalizeContext, payload: str, bioguide: str, role: str, since: int) -> int:
+    """One page of /member/{id}/sponsored-legislation or /cosponsored-legislation, from Congress `since` on."""
     row = ctx.conn.execute("SELECT id FROM legislator WHERE bioguide_id=?", (bioguide,)).fetchone()
     if row is None:
         log.warning("sponsorships for unknown legislator %s skipped", bioguide)
@@ -81,7 +81,8 @@ def normalize_sponsorship_page(ctx: NormalizeContext, payload: str, bioguide: st
     key = "sponsoredLegislation" if role == "sponsor" else "cosponsoredLegislation"
     n = 0
     for item in json.loads(payload).get(key) or []:
-        if str(item.get("congress")) != str(congress):
+        congress = int(item.get("congress") or 0)
+        if congress < since:
             continue
         ref = _item_ref(item)
         if not ref:

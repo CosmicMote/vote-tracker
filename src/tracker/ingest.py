@@ -16,6 +16,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
+from . import congress as calendar
 from . import db
 from .config import Settings
 from .normalize import house as house_norm
@@ -27,6 +28,7 @@ from .sources.http import HttpClient, HttpError
 from .sources.legislators import Crosswalk, Person, fetch_crosswalk
 from .sources.senate_xml import SenateClient
 from .sources.voteview import VoteviewClient
+from .succession import follow_seats, open_seats
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +63,8 @@ class Sources:
 class IngestResult:
     stats: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
     failed_sources: list[str] = field(default_factory=list)
+    unpublished: list[str] = field(default_factory=list)  # e.g. '120th Congress Senate votes'
+    seat_changes: list[str] = field(default_factory=list)  # tracked seats that changed hands
     # Bills to fetch: ref -> True when referenced by something recent (a fresh CRS summary may exist).
     bill_refs: dict[BillRef, bool] = field(default_factory=dict)
 
@@ -79,10 +83,14 @@ class IngestResult:
         return "ok"
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "sources": {k: dict(v) for k, v in sorted(self.stats.items())},
             "failed_sources": self.failed_sources,
         }
+        for key in ("unpublished", "seat_changes"):
+            if value := getattr(self, key):
+                out[key] = value
+        return out
 
 
 def select_targets(
@@ -91,11 +99,12 @@ def select_targets(
     since: str | None,
     cutoff: str,
     stored: set[int],
+    begin: str | None = None,
 ) -> list[int]:
     """Roll numbers to fetch from a vote list of (roll, ISO date).
 
-    New votes are those above the cursor. With no cursor yet, start from --since or, by default,
-    the corrections window. --since also backfills anything on or after it not yet stored.
+    New votes are those above the cursor. With no cursor yet, start from --since, else from `begin`
+    (a session that follows one already stored is wanted whole), else the corrections window. --since also backfills anything on or after it not yet stored.
     Every vote inside the corrections window is re-fetched.
     """
     out = set()
@@ -103,7 +112,7 @@ def select_targets(
         if cursor > 0:
             new = roll > cursor
         else:
-            new = day >= (since or cutoff)
+            new = day >= (since or begin or cutoff)
         backfill = since is not None and day >= since and roll not in stored
         recent = day >= cutoff
         if new or backfill or recent:
@@ -126,6 +135,22 @@ def _stored_rolls(conn: sqlite3.Connection, source: str, kind: str, prefix: str)
     return {int(r["external_id"].rsplit("/", 1)[1]) for r in rows}
 
 
+def session_begins(conn: sqlite3.Connection, prefix: str, congresses: list[int]) -> dict[str, str]:
+    """First day of each session that continues earlier ones already stored. However late the first
+    update of a new session runs, it then fetches from the session's start, leaving no gap.
+    Read before a run, so a first-ever run still starts with just the corrections window."""
+    rows = conn.execute(
+        "SELECT source FROM sync_state WHERE source LIKE ? AND CAST(cursor AS INTEGER) > 0", (prefix + ":%",)
+    ).fetchall()
+    stored = [r["source"].split(":", 1)[1] for r in rows]
+    out = {}
+    for c in congresses:
+        for n, session in enumerate(calendar.sessions(c)):
+            if any(s < session for s in stored):  # '119-2' < '120-1'
+                out[session] = f"{calendar.start(c).year + n}-01-01" if n else calendar.start(c).isoformat()
+    return out
+
+
 def _age_days(fetched_at: str, now: datetime) -> float:
     then = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
     return (now - then).total_seconds() / 86400
@@ -137,21 +162,27 @@ def _age_days(fetched_at: str, now: datetime) -> float:
 def ensure_crosswalk(
     conn: sqlite3.Connection, settings: Settings, http: HttpClient, result: IngestResult, now: datetime, force: bool = False
 ) -> Crosswalk:
-    """Refresh the congress-legislators files when older than the configured age."""
+    """Refresh the congress-legislators files when older than the configured age, then hand on the
+    seats of tracked members who left. The files are checked daily while a change is expected."""
+    max_age = settings.storage.crosswalk_max_age_days
+    if expecting_change(conn, settings):
+        max_age = min(max_age, 0.5)
     files = [("legislators_current", "current", settings.storage.crosswalk_url)]
     if settings.storage.crosswalk_historical_url:
         files.append(("legislators_historical", "historical", settings.storage.crosswalk_historical_url))
     stats = result.stats["legislators"]
     for kind, ext, url in files:
         row = db.get_raw(conn, "legislators", kind, ext)
-        if row and not force and _age_days(row["fetched_at"], now) < settings.storage.crosswalk_max_age_days:
+        if row and not force and _age_days(row["fetched_at"], now) < max_age:
             stats["fresh"] += 1
             continue
         try:
             fetched = fetch_crosswalk(http, url)
             json.loads(fetched.text)  # refuse to store something that is not JSON
-            stats["changed" if db.store_raw(conn, "legislators", kind, ext, fetched.text, fetched.url) else "unchanged"] += 1
-            conn.commit()
+            changed = db.store_raw(conn, "legislators", kind, ext, fetched.text, fetched.url)
+            stats["changed" if changed else "unchanged"] += 1
+            if changed:
+                force = True  # whoever left the current list is now in the historical one
         except Exception as e:  # noqa: BLE001
             if row is None and kind == "legislators_current":
                 raise
@@ -159,21 +190,46 @@ def ensure_crosswalk(
             stats["errors"] += 1
     db.set_sync(conn, "legislators", None)
     conn.commit()
-    crosswalk = load_crosswalk(conn, settings.congress.number)
+    crosswalk = load_crosswalk(conn)
     assert crosswalk is not None
+    result.seat_changes += follow_seats(conn, settings, crosswalk)
     return crosswalk
 
 
-def resolve_tracked(crosswalk: Crosswalk, tracked: list[str]) -> list[Person]:
-    """Fail fast if any configured Bioguide ID cannot be resolved."""
-    return [crosswalk.resolve(b) for b in tracked]
+def expecting_change(conn: sqlite3.Connection, settings: Settings) -> bool:
+    """Whether the stored member list is due to change: it still shows terms that have ended (a new
+    Congress began), a tracked member is missing from it, or a tracked seat is vacant."""
+    row = db.get_raw(conn, "legislators", "legislators_current", "current")
+    if row is None:
+        return False
+    if open_seats(conn):
+        return True
+    current = Crosswalk.from_json(row["payload"]).current
+    today = calendar.today().isoformat()
+    return any(p.terms[-1].end <= today for p in current.values()) or any(
+        b not in current for b in settings.members.tracked
+    )
+
+
+def resolve_tracked(conn: sqlite3.Connection, crosswalk: Crosswalk, tracked: list[str]) -> list[Person]:
+    """The tracked members. One who has just left is skipped, never stopping the others; an ID that
+    was never a member of Congress (a typo in config.toml) fails fast."""
+    people = []
+    for b in tracked:
+        if person := crosswalk.by_bioguide.get(b):
+            people.append(person)
+        elif conn.execute("SELECT 1 FROM legislator WHERE bioguide_id=?", (b,)).fetchone():
+            log.warning("tracked member %s is missing from the member list; skipping them for now", b)
+        else:
+            crosswalk.resolve(b)
+    return people
 
 
 def ingest_members(
     conn: sqlite3.Connection,
     cg: CongressGovClient,
     people: list[Person],
-    congress: int,
+    congresses: list[int],
     result: IngestResult,
     cutoff: str,
 ) -> None:
@@ -197,7 +253,8 @@ def ingest_members(
                     db.store_raw(conn, "congress_gov", kind, f"member/{b}/{kind}/{offset}", page.text, page.url)
                     stats[f"{kind}_pages"] += 1
                     for item in page.json().get(key) or []:
-                        if str(item.get("congress")) != str(congress) or not item.get("type"):
+                        congress = item.get("congress")
+                        if congress not in congresses or not item.get("type"):
                             continue  # other Congresses, and amendments (no bill type)
                         ref = parse_bill_ref(f"{item['type']} {item.get('number', '')}")
                         if not ref:
@@ -248,10 +305,11 @@ def ingest_house(
     result: IngestResult,
     since: str | None,
     cutoff: str,
+    congress: int,
+    begins: dict[str, str],
 ) -> None:
-    congress = settings.congress.number
     stats = result.stats["congress_gov:house"]
-    for session_id in settings.sessions:
+    for session_id in calendar.sessions(congress):
         session = int(session_id.split("-")[1])
         sync_key = f"house_votes:{session_id}"
         items: list[tuple[int, str]] = []
@@ -269,7 +327,7 @@ def ingest_house(
         sync = db.get_sync(conn, sync_key)
         cursor = int(sync["cursor"]) if sync and sync["cursor"] else 0
         stored = _stored_rolls(conn, "congress_gov", "house_vote_members", f"house/{congress}/{session}/")
-        targets = select_targets(items, cursor, since, cutoff, stored)
+        targets = select_targets(items, cursor, since, cutoff, stored, begins.get(session_id))
         dates = dict(items)
         fetched, failed = [], []
         for roll in targets:
@@ -309,10 +367,11 @@ def ingest_senate(
     result: IngestResult,
     since: str | None,
     cutoff: str,
+    congress: int,
+    begins: dict[str, str],
 ) -> None:
-    congress = settings.congress.number
     stats = result.stats["senate_xml"]
-    for session_id in settings.sessions:
+    for session_id in calendar.sessions(congress):
         session = int(session_id.split("-")[1])
         sync_key = f"senate_votes:{session_id}"
         try:
@@ -320,6 +379,8 @@ def ingest_senate(
         except HttpError as e:
             if e.status == 404:
                 log.info("no Senate vote menu for %s", session_id)
+                if session_id == f"{calendar.current()}-1":
+                    result.unpublished.append(f"{calendar.ordinal(congress)} Congress Senate votes")
                 continue
             raise
         db.store_raw(conn, "senate_xml", "senate_vote_menu", f"senate/{congress}/{session}", menu.text, menu.url)
@@ -328,7 +389,7 @@ def ingest_senate(
         sync = db.get_sync(conn, sync_key)
         cursor = int(sync["cursor"]) if sync and sync["cursor"] else 0
         stored = _stored_rolls(conn, "senate_xml", "senate_vote", f"senate/{congress}/{session}/")
-        targets = select_targets(items, cursor, since, cutoff, stored)
+        targets = select_targets(items, cursor, since, cutoff, stored, begins.get(session_id))
         dates = dict(items)
         fetched, failed = [], []
         for roll in targets:
@@ -357,22 +418,32 @@ def ingest_senate_voteview(
     result: IngestResult,
     since: str | None,
     cutoff: str,
+    congress: int,
+    begins: dict[str, str],
 ) -> None:
     """Download the Congress's three Senate files whole; corrections arrive with every download.
-    Bills are queued for the same votes the senate.gov path would fetch: new, recent, or --since."""
-    congress = settings.congress.number
+    Bills are queued for the same votes the senate.gov path would fetch: new, recent, or --since.
+    Voteview adds a new Congress's files some time after it begins; until then they are 404."""
     stats = result.stats["voteview"]
     ext = f"S{congress}"
-    for kind in ("voteview_rollcalls", "voteview_votes", "voteview_members"):
-        f = vv.fetch(kind, congress)
+    try:
+        files = {kind: vv.fetch(kind, congress) for kind in ("voteview_rollcalls", "voteview_votes", "voteview_members")}
+    except HttpError as e:
+        if e.status != 404 or congress != calendar.current() or db.get_raw(conn, "voteview", "voteview_rollcalls", ext):
+            raise
+        log.info("Voteview has no files for the %s Congress yet", calendar.ordinal(congress))
+        result.unpublished.append(f"{calendar.ordinal(congress)} Congress Senate votes")
+        return
+    for f in files.values():
         if not f.text.lstrip().startswith("congress,"):
             raise ValueError(f"{f.url} did not return a Voteview CSV")
+    for kind, f in files.items():
         stats["changed" if db.store_raw(conn, "voteview", kind, ext, f.text, f.url) else "unchanged"] += 1
     conn.commit()
 
     rollcalls = [r for r in csv.DictReader(io.StringIO(db.get_raw(conn, "voteview", "voteview_rollcalls", ext)["payload"]))
                  if r["chamber"] == "Senate"]
-    for session_id in settings.sessions:
+    for session_id in calendar.sessions(congress):
         session = session_id.split("-")[1]
         rows = {int(r["clerk_rollnumber"]): r for r in rollcalls if r["session"] == session}
         if not rows:
@@ -381,7 +452,7 @@ def ingest_senate_voteview(
         sync = db.get_sync(conn, sync_key)
         cursor = int(sync["cursor"]) if sync and sync["cursor"] else 0
         items = [(roll, r["date"]) for roll, r in rows.items()]
-        targets = select_targets(items, cursor, since, cutoff, set(range(1, cursor + 1)))
+        targets = select_targets(items, cursor, since, cutoff, set(range(1, cursor + 1)), begins.get(session_id))
         for roll in targets:
             ref = parse_bill_ref(rows[roll].get("bill_number") or "")
             result.want_bill((str(congress), *ref) if ref else None, rows[roll]["date"] >= cutoff)
@@ -431,10 +502,10 @@ def ingest_bills(
 # --- entry point --------------------------------------------------------------
 
 
-def record_chamber_health(conn: sqlite3.Connection, chamber: str, ok: bool) -> None:
+def record_chamber_health(conn: sqlite3.Connection, chamber: str, ok: bool, unpublished: bool = False) -> None:
     """sync_state rows the digest reads to say when a chamber's data is stale."""
     now = db.utcnow()
-    db.set_sync(conn, f"ingest_attempt:{chamber}", "ok" if ok else "failed", now)
+    db.set_sync(conn, f"ingest_attempt:{chamber}", ("unpublished" if unpublished else "ok") if ok else "failed", now)
     if ok:
         db.set_sync(conn, f"ingest_ok:{chamber}", None, now)
     conn.commit()
@@ -452,34 +523,48 @@ def run_ingest(
     cutoff = (now.date() - timedelta(days=settings.storage.corrections_window_days)).isoformat()
     since_s = since.isoformat() if since else None
     result = IngestResult()
+    # Both Congresses are fetched for a while around a changeover, and every one back to --since.
+    today = now.astimezone(calendar.EASTERN).date()
+    first_day = min(today - timedelta(days=calendar.OVERLAP_DAYS), since or today)
+    congresses = list(range(calendar.number_on(first_day), calendar.number_on(today) + 1))
 
     crosswalk = ensure_crosswalk(conn, settings, sources.http, result, now)
-    people = resolve_tracked(crosswalk, settings.members.tracked)
+    people = resolve_tracked(conn, crosswalk, settings.members.tracked)
+    # A member who just left still has bills from their last weeks to collect.
+    former = (crosswalk.by_bioguide.get(b) for b in settings.members.former)
+    people += [p for p in former if p and p.terms[-1].end >= first_day.isoformat()]
 
     if sources.congress is None:
         log.error("CONGRESS_GOV_API_KEY is not set: skipping House votes, members and bills")
         result.failed_sources.append("congress_gov")
     else:
-        ingest_members(conn, sources.congress, people, settings.congress.number, result, cutoff)
+        ingest_members(conn, sources.congress, people, congresses, result, cutoff)
 
     chambers = [chamber] if chamber else ["house", "senate"]
+    voteview = settings.senate.source == "voteview"
     for ch in chambers:
-        try:
-            if ch == "house":
-                if sources.congress is None:
-                    raise RuntimeError("no Congress.gov API key")
-                ingest_house(conn, sources.congress, settings, result, since_s, cutoff)
-            elif settings.senate.source == "voteview":
-                assert sources.voteview is not None
-                ingest_senate_voteview(conn, sources.voteview, settings, result, since_s, cutoff)
-            else:
-                ingest_senate(conn, sources.senate, settings, result, since_s, cutoff)
-            record_chamber_health(conn, ch, ok=True)
-        except Exception as e:  # noqa: BLE001 - one chamber never blocks the other
-            conn.rollback()
-            log.error("%s ingest failed: %s", ch, e, exc_info=True)
+        prefix = "house_votes" if ch == "house" else "voteview_votes" if voteview else "senate_votes"
+        begins = session_begins(conn, prefix, congresses)
+        ok, waiting = True, len(result.unpublished)
+        for number in congresses:
+            args = (settings, result, since_s, cutoff, number, begins)
+            try:
+                if ch == "house":
+                    if sources.congress is None:
+                        raise RuntimeError("no Congress.gov API key")
+                    ingest_house(conn, sources.congress, *args)
+                elif voteview:
+                    assert sources.voteview is not None
+                    ingest_senate_voteview(conn, sources.voteview, *args)
+                else:
+                    ingest_senate(conn, sources.senate, *args)
+            except Exception as e:  # noqa: BLE001 - one chamber or Congress never blocks the other
+                conn.rollback()
+                log.error("%s ingest failed for Congress %d: %s", ch, number, e, exc_info=True)
+                ok = False
+        if not ok:
             result.failed_sources.append(f"{ch}_votes")
-            record_chamber_health(conn, ch, ok=False)
+        record_chamber_health(conn, ch, ok, unpublished=len(result.unpublished) > waiting)
 
     if sources.congress is not None:
         try:

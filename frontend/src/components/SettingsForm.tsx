@@ -20,7 +20,6 @@ const HIDDEN_SECTIONS = new Set(["secrets", "members"]);
 const COLLAPSED_SECTIONS = new Set(["scoring", "storage"]);
 
 const SECTION_TITLES: Record<string, string> = {
-  congress: "Congress",
   http: "HTTP",
   senate: "Senate votes",
   llm: "Summaries (LLM)",

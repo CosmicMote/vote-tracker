@@ -11,7 +11,7 @@ from typing import Iterator, Optional
 
 import typer
 
-from . import analyze, db, pipeline
+from . import analyze, congress, db, pipeline
 from .config import Settings, load_settings
 from .logs import configure_logging
 
@@ -216,7 +216,7 @@ def members() -> None:
     with cli_stage(), logged_run(conn, "members") as run:
         try:
             crosswalk = ensure_crosswalk(conn, s, http, IngestResult(), datetime.now().astimezone())
-            people = resolve_tracked(crosswalk, s.members.tracked)
+            people = resolve_tracked(conn, crosswalk, s.members.tracked)
         except CrosswalkError as e:
             raise pipeline.StageFailed("members", str(e)) from None
         finally:
@@ -233,13 +233,13 @@ def members() -> None:
 @app.command("explain-vote")
 def explain_vote(
     chamber: str = typer.Argument(..., help="house or senate"),
-    session: str = typer.Argument(..., help="Session, e.g. 119-1 (or just 1 for the configured Congress)"),
+    session: str = typer.Argument(..., help="Session, e.g. 119-1 (or just 1 for the current Congress)"),
     roll: int = typer.Argument(..., help="Roll-call number"),
 ) -> None:
     """Print classification, threshold, caucus positions and score for one vote."""
     s = settings()
     if "-" not in session:
-        session = f"{s.congress.number}-{session}"
+        session = f"{congress.current()}-{session}"
     conn = open_db(s)
     with cli_stage(), logged_run(conn, "explain-vote") as run:
         run["stats"] = {"vote": f"{chamber}/{session}/{roll}"}

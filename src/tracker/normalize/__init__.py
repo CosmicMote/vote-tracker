@@ -7,7 +7,7 @@ import sqlite3
 from collections import Counter
 from typing import Callable
 
-from .. import classify, db
+from .. import classify, congress, db
 from ..config import Settings
 from ..sources.legislators import Crosswalk, CrosswalkError
 from . import bills, house, senate, voteview
@@ -18,30 +18,37 @@ log = logging.getLogger(__name__)
 
 
 COMMIT_EVERY = 25
+EARLIEST_CONGRESS = 118  # the first with House votes on Congress.gov, so the earliest a backfill can reach
 
 
 class Incomplete(Exception):
     """A record that cannot be normalized until another record arrives; retried next run."""
 
 
-def load_crosswalk(conn: sqlite3.Connection, congress: int = 119) -> Crosswalk | None:
+def load_crosswalk(conn: sqlite3.Connection) -> Crosswalk | None:
     row = db.get_raw(conn, "legislators", "legislators_current", "current")
     if row is None:
         return None
     hist = db.get_raw(conn, "legislators", "legislators_historical", "historical")
-    # Former members matter only if they served in this Congress (which began on Jan 3 of an odd year).
-    start_year = 1789 + 2 * (congress - 1)
-    return Crosswalk.from_json(row["payload"], hist["payload"] if hist else None, since=f"{start_year}-01-03")
+    # Former members matter only if they served in a Congress whose votes can be stored.
+    since = congress.start(EARLIEST_CONGRESS).isoformat()
+    return Crosswalk.from_json(row["payload"], hist["payload"] if hist else None, since=since)
 
 
-def sync_tracked(ctx: NormalizeContext, tracked: list[str]) -> None:
-    """Upsert configured members from the crosswalk and set the tracked flag on exactly them."""
+def sync_tracked(ctx: NormalizeContext, settings: Settings) -> None:
+    """Upsert configured members from the crosswalk and set the tracked flag on exactly them:
+    those tracked now, and former ones, who still appear in the weeks they served."""
     if ctx.crosswalk is None:
         raise CrosswalkError("No crosswalk in the database; run `tracker ingest` first")
     ids = []
-    for bioguide in tracked:
-        person = ctx.crosswalk.resolve(bioguide)
-        ids.append(ctx.legislator_from_person(person))
+    for bioguide in [*settings.members.tracked, *settings.members.former]:
+        person = ctx.crosswalk.by_bioguide.get(bioguide)
+        if person:
+            ids.append(ctx.legislator_from_person(person))
+        elif row := ctx.conn.execute("SELECT id FROM legislator WHERE bioguide_id=?", (bioguide,)).fetchone():
+            ids.append(int(row["id"]))
+        else:
+            ctx.crosswalk.resolve(bioguide)  # never seen anywhere: raises with a clear message
     marks = ",".join("?" for _ in ids)
     ctx.conn.execute(f"UPDATE legislator SET tracked = CASE WHEN id IN ({marks}) THEN 1 ELSE 0 END", ids)
 
@@ -76,9 +83,8 @@ def _each(
     ctx.conn.commit()
 
 
-def normalize_voteview(ctx: NormalizeContext, settings: Settings, all_records: bool) -> None:
-    """The three Voteview files are parsed together whenever any of them changed."""
-    ext = f"S{settings.congress.number}"
+def normalize_voteview(ctx: NormalizeContext, ext: str, all_records: bool) -> None:
+    """One Congress's ('S119') three Voteview files are parsed together whenever any of them changed."""
     rows = {k: db.get_raw(ctx.conn, "voteview", k, ext) for k in ("voteview_rollcalls", "voteview_votes", "voteview_members")}
     if any(r is None for r in rows.values()):
         return
@@ -112,9 +118,11 @@ def reclassify_house_resolutions(conn: sqlite3.Connection) -> int:
 
 def run_normalize(conn: sqlite3.Connection, settings: Settings, all_records: bool = False) -> Counter:
     ctx = NormalizeContext(
-        conn=conn, crosswalk=load_crosswalk(conn, settings.congress.number), tracked=set(settings.members.tracked)
+        conn=conn,
+        crosswalk=load_crosswalk(conn),
+        tracked={*settings.members.tracked, *settings.members.former},
     )
-    sync_tracked(ctx, settings.members.tracked)
+    sync_tracked(ctx, settings)
     conn.commit()
     pending = lambda source, kind: db.pending_raw(conn, source, kind, all_records)  # noqa: E731
 
@@ -149,15 +157,21 @@ def run_normalize(conn: sqlite3.Connection, settings: Settings, all_records: boo
             lambda r: senate.normalize_vote(ctx, r["payload"], r["url"]),
         )
     else:
-        normalize_voteview(ctx, settings, all_records)
+        files = conn.execute(
+            "SELECT external_id FROM raw_record WHERE source='voteview' AND kind='voteview_rollcalls' ORDER BY external_id"
+        ).fetchall()
+        for f in files:
+            normalize_voteview(ctx, f["external_id"], all_records)
 
+    # Sponsorships are kept for every Congress that has votes, so earlier weeks list them too.
+    since = congress.first_stored(conn)
     for kind, role in (("sponsored", "sponsor"), ("cosponsored", "cosponsor")):
         _each(
             ctx,
             pending("congress_gov", kind),
             kind,
             lambda r, role=role: bills.normalize_sponsorship_page(
-                ctx, r["payload"], r["external_id"].split("/")[1], role, settings.congress.number
+                ctx, r["payload"], r["external_id"].split("/")[1], role, since
             ),
         )
     _each(

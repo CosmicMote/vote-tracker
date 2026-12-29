@@ -33,6 +33,16 @@ class Affiliation:
     caucus: str  # code; equals party unless the term says otherwise
 
 
+@dataclass(frozen=True)
+class Term:
+    chamber: str  # 'house' | 'senate'
+    state: str
+    district: str | None
+    senate_class: int | None
+    start: str
+    end: str
+
+
 @dataclass
 class Person:
     bioguide: str
@@ -44,6 +54,7 @@ class Person:
     district: str | None
     affiliations: list[Affiliation] = field(default_factory=list)  # all terms, oldest first
     leadership_roles: list[dict[str, Any]] = field(default_factory=list)
+    terms: list[Term] = field(default_factory=list)  # oldest first
 
     @property
     def party(self) -> str:
@@ -82,33 +93,47 @@ def _affiliations(term: dict[str, Any]) -> list[Affiliation]:
     return out
 
 
+def _term(t: dict[str, Any]) -> Term:
+    senate = t.get("type") == "sen"
+    district = t.get("district")
+    return Term(
+        chamber="senate" if senate else "house",
+        state=t.get("state", ""),
+        district=None if senate or district is None else str(district),
+        senate_class=t.get("class") if senate else None,
+        start=t["start"],
+        end=t["end"],
+    )
+
+
 def parse_person(entry: dict[str, Any]) -> Person | None:
     ids = entry.get("id", {})
     bioguide = ids.get("bioguide")
     terms = entry.get("terms") or []
     if not bioguide or not terms:
         return None
-    current = terms[-1]
+    held = [_term(t) for t in terms]
+    current = held[-1]
     name = entry.get("name", {})
     full = name.get("official_full") or " ".join(p for p in (name.get("first"), name.get("last")) if p)
     affiliations = [a for t in terms for a in _affiliations(t)]
-    district = current.get("district")
     return Person(
         bioguide=bioguide,
         lis=ids.get("lis"),
         name=full,
         last_name=name.get("last", full.split()[-1]),
-        chamber="senate" if current.get("type") == "sen" else "house",
-        state=current.get("state", ""),
-        district=None if current.get("type") == "sen" or district is None else str(district),
+        chamber=current.chamber,
+        state=current.state,
+        district=current.district,
         affiliations=affiliations,
         leadership_roles=list(entry.get("leadership_roles") or []),
+        terms=held,
     )
 
 
 class Crosswalk:
     """Current members, plus (optionally) former members so votes cast before someone left
-    office still map to a Bioguide ID. Only current members can be tracked."""
+    office still map to a Bioguide ID. Only current members can be chosen."""
 
     def __init__(self, current: list[Person], former: list[Person] | None = None):
         self.current = {p.bioguide: p for p in current}
@@ -133,8 +158,6 @@ class Crosswalk:
         person = self.current.get(bioguide.upper())
         if person is None:
             raise CrosswalkError(f"Bioguide ID {bioguide} is not a current member in the crosswalk")
-        if person.chamber == "senate" and not person.lis:
-            raise CrosswalkError(f"Senator {bioguide} has no LIS ID in the crosswalk")
         return person
 
     def from_lis(self, lis: str) -> Person | None:

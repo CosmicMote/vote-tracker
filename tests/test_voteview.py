@@ -188,6 +188,6 @@ def test_non_csv_response_is_rejected(conn, settings):
     http = HttpClient("test/0.1", min_interval_seconds=0, max_attempts=1, sleep=lambda s: None)
     with pytest.raises(ValueError):
         ingest_senate_voteview(conn, VoteviewClient(http, settings.senate.voteview_url), settings,
-                               IngestResult(), None, "2025-12-11")
+                               IngestResult(), None, "2025-12-11", 119, {})
     http.close()
     assert db.get_raw(conn, "voteview", "voteview_rollcalls", "S119") is None

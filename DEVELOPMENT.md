@@ -83,7 +83,7 @@ A FastAPI JSON API plus a React single-page app, on top of the same pipeline cod
 - Opening a week runs analyze only when its inputs changed. `sync_state` holds `data_version`, bumped by ingest/normalize, and `analyzed:<week>`, a signature of the data version, tracked members and scoring settings.
 - `src/tracker/config_store.py` writes settings back with `tomlkit`. Only lines whose values changed are rewritten, so comments and layout survive, and the previous file is kept as `config.toml.bak`.
 - The settings form is generated from the pydantic models' JSON Schema. Two kinds of validation apply: **startup rules** (types, ranges, `HH:MM` times, the time zone, `http(s)` URLs), which the program can't run without, and **readiness rules** for email (a real SMTP host and addresses). Readiness rules block saving and sending, but only log a warning when a config file loads, so a half-finished `[email]` section never locks you out.
-- **Finding your members.** The Members tab's "Use my location" button asks the browser for its position (only offered on secure pages: https, or http on localhost) and passes it to `/api/locate`. `sources/census.py` asks the US Census Bureau geocoder for the state and district, rounded to 4 decimal places, and nothing is stored. Each geocoder vintage carries one Congress's district map, and the "Current" vintage moves to the next Congress before it is seated (states redistrict mid-decade too), so vintages are tried until one has `congress.number`'s map. At-large seats and delegates come back as district `0`, as in the crosswalk. With nothing selected, the page fills in the state's senators (first, for delegation splits) and that district's representative, unsaved. On a first visit it locates automatically only if the browser already allows location, so the permission prompt appears only on a click.
+- **Finding your members.** The Members tab's "Use my location" button asks the browser for its position (only offered on secure pages: https, or http on localhost) and passes it to `/api/locate`. `sources/census.py` asks the US Census Bureau geocoder for the state and district, rounded to 4 decimal places, and nothing is stored. Each geocoder vintage carries one Congress's district map, and the "Current" vintage moves to the next Congress before it is seated (states redistrict mid-decade too), so vintages are tried until one has the current Congress's map. At-large seats and delegates come back as district `0`, as in the crosswalk. With nothing selected, the page fills in the state's senators (first, for delegation splits) and that district's representative, unsaved. On a first visit it locates automatically only if the browser already allows location, so the permission prompt appears only on a click.
 - The frontend lives in `frontend/` (Vite + React + TypeScript, no other runtime dependencies) and uses only relative URLs, so the same build works under any `API_PATH`.
 
 **API.** Interactive docs are at `/docs`.
@@ -160,7 +160,9 @@ Each stage is safe to re-run. Stages 1–3 are deterministic and only stage 4 ca
 
 ### 1. Ingest (`ingest.py`, `sources/`)
 
-- **Crosswalk.** Downloads [congress-legislators](https://github.com/unitedstates/congress-legislators) `legislators-current.json` when the stored copy is more than 7 days old, then resolves each tracked Bioguide ID to chamber, state, district and LIS ID. If any ID cannot be resolved, ingest stops with a clear error.
+- **Crosswalk.** Downloads [congress-legislators](https://github.com/unitedstates/congress-legislators) `legislators-current.json` when the stored copy is more than 7 days old, then resolves each tracked Bioguide ID to chamber, state and district. The list is checked daily while a change is expected: it still shows ended terms, or a tracked seat is vacant. An ID that was never a member of Congress stops ingest with a clear error.
+- **Seat changes (`succession.py`).** After each crosswalk check, a tracked member who has left moves to `members.former`, and the holder of the same House district or Senate class is tracked instead. Both are saved to `config.toml`. A vacant seat is remembered in `sync_state` (`open_seat:house:CO:5`) until someone holds it. A representative who moves to the Senate stays tracked, and their old district's new representative is added.
+- **Congresses (`congress.py`).** The Congress follows from the date and is not configured. Each run covers every Congress from 60 days ago (or `--since`) to today. The first run in a new session fetches from its first day if an earlier session is already stored. A 404 from Voteview for the current Congress means "not published yet", not a failure.
 - **Members.** Fetches each tracked member, plus their sponsored and cosponsored legislation.
 - **House votes.** Lists each session's votes from Congress.gov, then fetches detail and member positions for new votes, meaning those above the roll number stored in `sync_state`.
 - **Senate votes.** With `source = "voteview"` (the default), it downloads the Congress's three Senate CSV files (roll calls, positions, members), about 3 MB in total, and queues the bills referenced by new, recent or `--since` votes. With `source = "senate_gov"`, it fetches the session's vote menu XML from senate.gov, then each new vote file.
@@ -312,8 +314,7 @@ Everything lives in `config.toml`; see [config.example.toml](config.example.toml
 
 | Section | Keys |
 | --- | --- |
-| `[members]` | `tracked`: Bioguide IDs |
-| `[congress]` | `number` (119) |
+| `[members]` | `tracked`: Bioguide IDs; `former`: tracked members who left office (maintained by the app) |
 | `[http]` | `user_agent` (include a contact address), `min_interval_seconds`, `timeout_seconds`, `max_attempts` |
 | `[senate]` | `source` (`voteview` or `senate_gov`), `voteview_url` |
 | `[llm]` | `provider`, `model`, `base_url`, `max_input_chars`, `prompt_version`, `effort`, `fallbacks` |
@@ -352,9 +353,11 @@ To update the render snapshots after an intended change, run `UPDATE_SNAPSHOTS=1
 
 The schema is in `src/tracker/schema.sql`. It already has the nullable columns state legislators will need (`openstates_id`, `jurisdiction`, `level`). `raw_record.normalized_hash` stores the payload hash at the last successful normalize; it is how "skip re-normalizing unchanged payloads" works across runs.
 
+`legislator_term` holds every seat each member has held; the digest uses it to show who served in a given week, and in which seat.
+
 `raw_record` kinds are `legislators_current`, `legislators_historical`, `member`, `sponsored`, `cosponsored`, `house_vote_list`, `house_vote`, `house_vote_members`, `amendment`, `bill`, `bill_summaries`, `bill_text`, `bill_text_version`, `senate_vote_menu`, `senate_vote`, and (source `voteview`) `voteview_rollcalls`, `voteview_votes` and `voteview_members`.
 
-`sync_state` holds per-session vote cursors (`house_votes:119-1`, `senate_votes:119-2`, …), per-chamber ingest health (`ingest_attempt:senate`, `ingest_ok:senate`) which the digest reads to warn about stale data, sent weeks (`digest_sent:<week>`), and the web app's `data_version` and `analyzed:<week>`.
+`sync_state` holds per-session vote cursors (`house_votes:119-1`, `senate_votes:119-2`, …), per-chamber ingest health (`ingest_attempt:senate`, `ingest_ok:senate`) which the digest reads to warn about stale data, vacant tracked seats (`open_seat:…`), sent weeks (`digest_sent:<week>`), and the web app's `data_version` and `analyzed:<week>`.
 
 ---
 

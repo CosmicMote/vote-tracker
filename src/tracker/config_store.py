@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,9 @@ import tomlkit
 from tomlkit.items import Table
 
 from .config import DEFAULT_BASE_WEIGHTS, Settings, migrate_config
+
+# Held while config.toml is read, changed and written back: jobs change it as well as the web app.
+config_lock = threading.RLock()
 
 # Fields whose value is a free-form mapping: replaced wholesale, so removed keys disappear.
 MAPPING_FIELDS = {("scoring", "base_weights"), ("scoring", "topic_boost")}

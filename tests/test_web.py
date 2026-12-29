@@ -94,7 +94,8 @@ def test_week_bounds_enforced(app_env, week, code):
 def test_digest_analyzes_once_until_something_changes(app_env):
     client, *_ = app_env
     first = client.get("/api/digest/2025-11-12").json()
-    assert first["week"] == {"start": "2025-11-10", "end": "2025-11-16", "label": "Nov 10, 2025 – Nov 16, 2025"}
+    assert first["week"] == {"start": "2025-11-10", "end": "2025-11-16", "label": "Nov 10, 2025 – Nov 16, 2025",
+                             "congress": 119}
     assert first["reanalyzed"] is True
     names = [m["name"] for m in first["digest"]["members"]]
     assert names == ["Diana DeGette", "Michael F. Bennet", "John W. Hickenlooper"]
@@ -154,7 +155,7 @@ def test_no_members_until_chosen(app_env):
     state.reload()
     with closing(state.conn()) as conn:
         pipeline.apply_tracked(conn, state.settings)
-    assert client.get("/api/members").json() == {"tracked": [], "members": [], "missing": []}
+    assert client.get("/api/members").json() == {"tracked": [], "members": [], "missing": [], "former": []}
     assert client.get("/api/digest/2025-11-10").json()["digest"]["members"] == []
     r = client.put("/api/members", json={"tracked": [" "]}, headers=HEADERS)
     assert r.status_code == 422 and "at least one" in r.json()["detail"]

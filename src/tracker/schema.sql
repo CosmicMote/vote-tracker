@@ -36,6 +36,18 @@ CREATE TABLE IF NOT EXISTS party_membership (
   end_date      TEXT
 );
 
+-- Every seat a member has held, so a past week shows who served then and in which seat
+CREATE TABLE IF NOT EXISTS legislator_term (
+  legislator_id INTEGER NOT NULL REFERENCES legislator(id),
+  chamber       TEXT NOT NULL,
+  state         TEXT NOT NULL,
+  district      TEXT,                -- NULL for senators
+  senate_class  INTEGER,             -- 1, 2 or 3; NULL for representatives
+  start_date    TEXT NOT NULL,
+  end_date      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS legislator_term_member ON legislator_term (legislator_id);
+
 CREATE TABLE IF NOT EXISTS bill (
   id           INTEGER PRIMARY KEY,
   jurisdiction TEXT NOT NULL,        -- 'us' (later: 'co')
